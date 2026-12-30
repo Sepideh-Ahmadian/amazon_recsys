@@ -1,86 +1,91 @@
 # amazon_recsys
 
-Does LLM-based review enrichment, checked by a Jev judge, improve graph-based recommendation?
+Cross-domain Amazon review data with aspect-based sentiment, checked by a decision model, for
+graph-based recommendation. See `CLAUDE.md` for the full specification.
 
-One Amazon review domain (All_Beauty) is enriched with an extractor LLM (aspects, sentiment,
-evidence), each extraction is judged by TypeSafe's Jev, and the results feed a weighted
-user-item graph and a knowledge graph. GAT and KG-GAT are compared against LightGCN and BPR-MF
-under one evaluation protocol. See `CLAUDE.md` for the full specification.
+Two parts:
+
+1. **Preprocessing** (`recsys prep ...`, `src/amazon_recsys/preprocessing/`): builds two
+   cross-domain review datasets from Amazon Reviews 2023 (McAuley Lab, UC San Diego), one per
+   domain pair, with only users active in both domains. Each review carries an ABSA result from
+   Qwen and a quality check of that result from Kev.
+2. **Models** (`recsys train ...`): graph recommenders (GAT, KG-GAT) against LightGCN and
+   BPR-MF. They still read the single-domain parquet tables under `data/<domain>/`; wiring them
+   to the pair tables is a later step.
 
 ## Setup
 
 ```bash
 uv venv --python 3.11 && source .venv/bin/activate
-uv pip install -e ".[dev]"
-cp .env.example .env        # then fill in the keys (never commit .env)
+uv pip install -e ".[ml,dev]"        # preprocessing alone needs only: uv pip install -e .
+cp .env.example .env                  # then fill in the model addresses (never commit .env)
 ```
 
 | Variable | Used for |
 |---|---|
-| `OPENROUTER_API_KEY` | extractor (`extractor.provider: openrouter`) |
-| `AZURE_OPENAI_*`, `EXTRACTOR_DEPLOYMENT` | extractor if `provider: azure` |
-| `TYPESAFE_API_KEY` | Jev judge |
+| `QWEN_BASE_URL`, `QWEN_MODEL` (`QWEN_API_KEY` optional) | stage 4, ABSA (OpenAI-compatible endpoint) |
+| `KEV_BASE_URL`, `KEV_MODEL` (`KEV_API_KEY` optional) | stage 5, `POST /v1/systemone` |
 
-Place the raw files in `data/raw/` (never modified):
-`All_Beauty.jsonl.gz` and `meta_All_Beauty.jsonl.gz`.
+Everything else (paths, URLs, thresholds, batch sizes) is in `configs/preprocessing.yaml`.
 
-## Reproduce
+## Preprocessing
+
+| Pair | Domains | Table |
+|---|---|---|
+| A | All_Beauty + Beauty_and_Personal_Care | `pair_a_intersection` |
+| B | All_Beauty + Clothing_Shoes_and_Jewelry | `pair_b_intersection` |
 
 ```bash
-make data                     # ingest -> filter (k-core + user cap from the domain config)
-recsys enrich --dry-run       # rows, tokens and cost estimate; no API call
-make enrich                   # extractor LLM (cached, resumable); LIMIT=N to cap
-make judge                    # Jev judge (cached, resumable); LIMIT=N to cap
-make calibrate                # export a blind labelling sheet; label it, then:
-recsys calibrate score labels.csv
-recsys calibrate thresholds labels.csv    # writes reports/judge_calibration.md
-make split                    # interactions -> leave-one-out splits
+recsys prep download --plan --all      # sizes and free space; downloads nothing
+recsys prep download                   # All_Beauty first (~134 MB): check it works
+recsys prep download --all             # then the large categories (~15 GB in total)
+recsys prep filter                     # both pairs: common users -> >= 5 words -> >= 3 per domain
+recsys prep items                      # metadata of the items in the final tables
+recsys prep absa --limit 100           # test run: prints the estimated total run time
+recsys prep absa-sample --n 10         # look at the results before the full run
+recsys prep absa --all
+recsys prep kev --limit 300
+recsys prep kev-export                 # reports/kev_calibration_sample.csv: label 200 reviews
+recsys prep kev-score reports/kev_calibration_sample.csv   # precision/recall per threshold
+# set kev.threshold in configs/preprocessing.yaml, then:
+recsys prep flag                       # recompute absa_high_quality without calling Kev
+recsys prep kev --all
+recsys prep check                      # final checks + reports/report.md
+```
+
+Every stage runs on its own, resumes where it stopped and is safe to re-run: `filter` skips a
+pair whose inputs and rules are unchanged (`--force` rebuilds it, keeping model results), and
+`absa`/`kev` only process reviews without a status. All output goes to
+`data/amazon_reviews.sqlite`: the two pair tables, `items`, `report_stats` and `stage_runs`
+(configuration, model versions and git commit of every run). Logs are in `data/logs/`.
+
+### Docker (on the server)
+
+```bash
+cp .env.example .env && $EDITOR .env    # QWEN_BASE_URL, KEV_BASE_URL, UID/GID
+make docker-build
+docker compose run --rm preprocessing download
+docker compose run --rm preprocessing filter
+```
+
+`data/` and `reports/` are mounted volumes, so the downloads, the database and the reports
+survive a rebuild. The compose file never builds, starts or changes the Qwen and Kev containers.
+
+## Models
+
+```bash
+make split                    # interactions -> leave-one-out splits (data/<domain>/)
 recsys kg-embed --exp kg_gat  # knowledge graph + cached PyKEEN embeddings
 for exp in mf lightgcn gat_plain gat_rating gat_enriched gat_enriched_judged kg_gat kg_gat_unjudged; do
   for seed in 0 1 2; do make train EXP=$exp SEED=$seed; done
 done
-make report                   # reports/results.md, results.csv, ndcg_at_10.png
+make report-runs              # reports/results.md, results.csv, ndcg_at_10.png
 ```
-
-Every command that calls a model supports `--dry-run` and `--limit N`. Re-running is free:
-responses are cached in `data/<domain>/interim/llm_cache.sqlite`, keyed by prompt/question hash,
-model and input.
-
-## Experiments
-
-| Experiment | Graph | Weighting | Judge filter | Model |
-|---|---|---|---|---|
-| `mf` | none | none | none | BPR-MF |
-| `lightgcn` | bipartite | none | none | LightGCN |
-| `gat_plain` | bipartite | none | none | GAT |
-| `gat_rating` | bipartite | rating | none | GAT |
-| `gat_enriched` | bipartite | rating_sentiment | off | GAT |
-| `gat_enriched_judged` | bipartite | rating_sentiment | 0.7 | GAT |
-| `kg_gat` | knowledge | none | judged-pass aspects only | KG-GAT |
-| `kg_gat_unjudged` | knowledge | none | every extracted aspect | KG-GAT |
-
-`gat_enriched` vs `gat_enriched_judged` (and `kg_gat` vs `kg_gat_unjudged`) isolate the value
-of the judge.
 
 ## Development
 
 ```bash
 make test        # fast suite (not slow, not integration)
-make test-all    # includes the end-to-end smoke test
-RUN_INTEGRATION=1 make test-integration   # real API calls; costs money
+make test-all    # includes the slow model smoke test
 make lint
 ```
-
-## Things worth knowing
-
-- The development subset is small by design (`max_users` in `configs/domains/all_beauty.yaml`),
-  so metrics are noisy and many held-out items are cold. Treat early numbers as a pipeline check.
-- On the 60-user subset every model is at chance level (a random scorer gets ndcg@10 0.015,
-  hit@10 0.031; the best model 0.019 / 0.039; train popularity is below random). Always read
-  results against a random scorer, and do not read differences between experiments as findings
-  until the data is large enough to separate them from noise.
-- Long runs should be started under `caffeinate -i`: an idle laptop can throttle a background
-  process for many minutes (this stretched a ~25 min enrichment to ~105 min of wall time).
-- Jev is not perfectly deterministic between calls; the cache is what makes a run reproducible.
-- `format_compliance` is a deterministic code check, not a Jev question (see `CLAUDE.md`).
-- The aspect knowledge graph carries no category relation: All_Beauty has two distinct categories.
